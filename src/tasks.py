@@ -3,11 +3,19 @@ import os
 from typing import Any
 
 from elasticsearch import Elasticsearch
+from elasticsearch.helpers import streaming_bulk
 from openrelik_worker_common.task_utils import create_task_result, get_input_files
 
 from .app import celery
 
 TASK_NAME = "openrelik-worker-elasticsearch.tasks.export"
+
+# Documents per _bulk request, and the most bytes one request may carry.
+BULK_CHUNK_SIZE = 1000
+BULK_MAX_CHUNK_BYTES = 50 * 1024 * 1024
+# How many indexing errors to keep in the task result.
+MAX_ERRORS_KEPT = 10
+BULK_ACTIONS = {"index", "create"}
 
 TASK_METADATA = {
     "display_name": "Elasticsearch Export",
@@ -171,6 +179,15 @@ def _normalize_document(raw: str, parse_json_lines: bool) -> dict[str, Any]:
     return {"value": parsed}
 
 
+def _is_bulk_action(document: dict[str, Any]) -> bool:
+    """An Elasticsearch bulk action line, such as {"index": {"_index": "x"}}."""
+    return (
+        len(document) == 1
+        and next(iter(document)) in BULK_ACTIONS
+        and isinstance(next(iter(document.values())), dict)
+    )
+
+
 @celery.task(bind=True, name=TASK_NAME, metadata=TASK_METADATA)
 def export(
     self,
@@ -180,7 +197,7 @@ def export(
     workflow_id: str = None,
     task_config: dict = None,
 ) -> str:
-    """Export upstream worker result files to Elasticsearch."""
+    """Export upstream worker result files to Elasticsearch with the bulk API."""
     del output_path
     input_files = get_input_files(pipe_result, input_files or [])
     task_config = task_config or {}
@@ -194,54 +211,83 @@ def export(
 
     client = _build_es_client(task_config)
 
+    counts = {"skipped_lines": 0, "bulk_action_lines": 0}
+
+    def actions():
+        for input_file in input_files:
+            file_path = input_file.get("path")
+            display_name = input_file.get("display_name")
+
+            with open(file_path, encoding="utf-8") as file_handle:
+                for line_number, line in enumerate(file_handle, start=1):
+                    if not line.strip():
+                        continue
+
+                    try:
+                        document = _normalize_document(line, parse_json_lines)
+                    except json.JSONDecodeError:
+                        counts["skipped_lines"] += 1
+                        continue
+
+                    # Bulk NDJSON files carry action lines; the index is ours.
+                    if parse_json_lines and _is_bulk_action(document):
+                        counts["bulk_action_lines"] += 1
+                        continue
+
+                    document.setdefault("openrelik_workflow_id", workflow_id)
+                    document.setdefault("openrelik_source_file", display_name)
+                    document.setdefault("openrelik_source_path", file_path)
+                    document.setdefault("openrelik_line_number", line_number)
+
+                    action = {"_index": index_name, "_source": document}
+                    doc_id = document.get(id_field) if id_field else None
+                    if doc_id:
+                        action["_id"] = str(doc_id)
+                    yield action
+
     indexed_documents = 0
-    skipped_lines = 0
+    failed_documents = 0
+    first_errors = []
+    for ok, item in streaming_bulk(
+        client,
+        actions(),
+        chunk_size=BULK_CHUNK_SIZE,
+        max_chunk_bytes=BULK_MAX_CHUNK_BYTES,
+        raise_on_error=False,
+        raise_on_exception=False,
+    ):
+        if ok:
+            indexed_documents += 1
+        else:
+            failed_documents += 1
+            if len(first_errors) < MAX_ERRORS_KEPT:
+                first_errors.append(json.dumps(item, default=str))
 
-    for input_file in input_files:
-        file_path = input_file.get("path")
-        display_name = input_file.get("display_name")
+        if (indexed_documents + failed_documents) % BULK_CHUNK_SIZE == 0:
+            self.send_event(
+                "task-progress",
+                data={
+                    "indexed_documents": indexed_documents,
+                    "failed_documents": failed_documents,
+                    "index_name": index_name,
+                },
+            )
 
-        with open(file_path, encoding="utf-8") as file_handle:
-            for line_number, line in enumerate(file_handle, start=1):
-                if not line.strip():
-                    continue
-
-                try:
-                    document = _normalize_document(line, parse_json_lines)
-                except json.JSONDecodeError:
-                    skipped_lines += 1
-                    continue
-
-                document.setdefault("openrelik_workflow_id", workflow_id)
-                document.setdefault("openrelik_source_file", display_name)
-                document.setdefault("openrelik_source_path", file_path)
-                document.setdefault("openrelik_line_number", line_number)
-
-                doc_id = document.get(id_field) if id_field else None
-
-                if doc_id:
-                    client.index(index=index_name, document=document, id=str(doc_id))
-                else:
-                    client.index(index=index_name, document=document)
-                indexed_documents += 1
-
-                if indexed_documents % 100 == 0:
-                    self.send_event(
-                        "task-progress",
-                        data={
-                            "indexed_documents": indexed_documents,
-                            "skipped_lines": skipped_lines,
-                            "index_name": index_name,
-                        },
-                    )
+    if failed_documents and not indexed_documents:
+        raise RuntimeError(
+            f"No documents were indexed; {failed_documents} failed. "
+            f"First error: {first_errors[0]}"
+        )
 
     return create_task_result(
         output_files=[],
         workflow_id=workflow_id,
-        command="elasticsearch.index",
+        command="elasticsearch.bulk",
         meta={
             "index_name": index_name,
             "indexed_documents": indexed_documents,
-            "skipped_lines": skipped_lines,
+            "failed_documents": failed_documents,
+            "first_errors": first_errors,
+            **counts,
         },
     )

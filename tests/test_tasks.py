@@ -81,6 +81,21 @@ def test_build_es_client_requires_credentials_for_basic_mode():
         tasks._build_es_client({"auth_mode": "basic"})
 
 
+def _fake_streaming_bulk(failures=()):
+    """A streaming_bulk stand-in that records the actions it was given."""
+    sent = []
+
+    def fake(client, actions, **kwargs):
+        for number, action in enumerate(actions):
+            sent.append(action)
+            if number in failures:
+                yield False, {"index": {"error": {"type": "mapper_parsing_exception"}}}
+            else:
+                yield True, {"index": {"result": "created"}}
+
+    return fake, sent
+
+
 @mock.patch("src.tasks.create_task_result")
 @mock.patch("src.tasks.get_input_files")
 @mock.patch("src.tasks._build_es_client")
@@ -97,25 +112,78 @@ def test_export_success(
     mock_client = mock.Mock()
     mock_build_client.return_value = mock_client
     mock_create_task_result.return_value = "encoded-result"
+    fake, sent = _fake_streaming_bulk()
 
-    result = tasks.export.run(
-        pipe_result="encoded",
-        workflow_id="wf-1",
-        task_config={
-            "index_name": "openrelik-results",
-            "id_field": "id",
-            "parse_json_lines": "true",
-        },
-    )
+    with mock.patch("src.tasks.streaming_bulk", fake):
+        result = tasks.export.run(
+            pipe_result="encoded",
+            workflow_id="wf-1",
+            task_config={
+                "index_name": "openrelik-results",
+                "id_field": "id",
+                "parse_json_lines": "true",
+            },
+        )
 
     assert result == "encoded-result"
-    assert mock_client.index.call_count == 2
-
-    first_call = mock_client.index.call_args_list[0]
-    assert first_call.kwargs["index"] == "openrelik-results"
-    assert first_call.kwargs["id"] == "1"
-    assert first_call.kwargs["document"]["openrelik_workflow_id"] == "wf-1"
+    mock_client.index.assert_not_called()
+    assert len(sent) == 2
+    assert sent[0]["_index"] == "openrelik-results"
+    assert sent[0]["_id"] == "1"
+    assert sent[0]["_source"]["openrelik_workflow_id"] == "wf-1"
+    meta = mock_create_task_result.call_args.kwargs["meta"]
+    assert meta["indexed_documents"] == 2
+    assert meta["failed_documents"] == 0
     mock_build_client.assert_called_once()
+
+
+@mock.patch("src.tasks.create_task_result")
+@mock.patch("src.tasks.get_input_files")
+@mock.patch("src.tasks._build_es_client")
+def test_export_skips_bulk_action_lines_and_counts_failures(
+    mock_build_client, mock_get_input_files, mock_create_task_result, tmp_path
+):
+    # Elasticsearch bulk NDJSON: action lines are not documents.
+    input_file = tmp_path / "results.ndjson"
+    input_file.write_text(
+        '{"index":{"_index":"other"}}\n{"message":"a"}\n'
+        '{"index":{"_index":"other"}}\n{"message":"b"}\n'
+        "not json\n"
+    )
+    mock_get_input_files.return_value = [
+        {"path": str(input_file), "display_name": "results.ndjson"}
+    ]
+    fake, sent = _fake_streaming_bulk(failures={1})
+
+    with mock.patch("src.tasks.streaming_bulk", fake):
+        tasks.export.run(workflow_id="wf-1", task_config={"index_name": "idx"})
+
+    assert [a["_source"]["message"] for a in sent] == ["a", "b"]
+    assert all(a["_index"] == "idx" for a in sent)
+    assert "_id" not in sent[0]
+    meta = mock_create_task_result.call_args.kwargs["meta"]
+    assert meta["indexed_documents"] == 1
+    assert meta["failed_documents"] == 1
+    assert meta["skipped_lines"] == 1
+    assert meta["bulk_action_lines"] == 2
+    assert "mapper_parsing_exception" in meta["first_errors"][0]
+
+
+@mock.patch("src.tasks.get_input_files")
+@mock.patch("src.tasks._build_es_client")
+def test_export_fails_when_nothing_indexed(
+    mock_build_client, mock_get_input_files, tmp_path
+):
+    input_file = tmp_path / "results.jsonl"
+    input_file.write_text('{"message":"a"}\n')
+    mock_get_input_files.return_value = [
+        {"path": str(input_file), "display_name": "results.jsonl"}
+    ]
+    fake, _ = _fake_streaming_bulk(failures={0})
+
+    with mock.patch("src.tasks.streaming_bulk", fake):
+        with pytest.raises(RuntimeError, match="No documents were indexed"):
+            tasks.export.run(workflow_id="wf-1", task_config={"index_name": "idx"})
 
 
 @mock.patch("src.tasks.get_input_files")
