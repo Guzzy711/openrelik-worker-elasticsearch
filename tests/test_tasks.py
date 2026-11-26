@@ -186,6 +186,34 @@ def test_export_fails_when_nothing_indexed(
             tasks.export.run(workflow_id="wf-1", task_config={"index_name": "idx"})
 
 
+@mock.patch("src.tasks.create_task_result")
+@mock.patch("src.tasks.get_input_files")
+@mock.patch("src.tasks._build_es_client")
+def test_export_sets_timestamp_from_datetime(
+    mock_build_client, mock_get_input_files, mock_create_task_result, tmp_path
+):
+    # Timesketch JSONL has datetime but no @timestamp, which Kibana needs.
+    input_file = tmp_path / "timeline.jsonl"
+    input_file.write_text(
+        '{"message":"a","datetime":"2026-11-26T10:31:12+00:00"}\n'
+        '{"message":"b","datetime":"2026-11-26T10:31:12+00:00",'
+        '"@timestamp":"2020-01-01T00:00:00+00:00"}\n'
+        '{"message":"c"}\n'
+    )
+    mock_get_input_files.return_value = [
+        {"path": str(input_file), "display_name": "timeline.jsonl"}
+    ]
+    fake, sent = _fake_streaming_bulk()
+
+    with mock.patch("src.tasks.streaming_bulk", fake):
+        tasks.export.run(workflow_id="wf-1", task_config={"index_name": "idx"})
+
+    sources = [a["_source"] for a in sent]
+    assert sources[0]["@timestamp"] == "2026-11-26T10:31:12+00:00"
+    assert sources[1]["@timestamp"] == "2020-01-01T00:00:00+00:00"
+    assert "@timestamp" not in sources[2]
+
+
 @mock.patch("src.tasks.get_input_files")
 def test_export_requires_index_name(mock_get_input_files):
     mock_get_input_files.return_value = []

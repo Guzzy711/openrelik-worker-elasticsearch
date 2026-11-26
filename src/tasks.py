@@ -234,6 +234,9 @@ def export(
                         counts["bulk_action_lines"] += 1
                         continue
 
+                    # Kibana data views use @timestamp; Timesketch JSONL has datetime.
+                    if "datetime" in document:
+                        document.setdefault("@timestamp", document["datetime"])
                     document.setdefault("openrelik_workflow_id", workflow_id)
                     document.setdefault("openrelik_source_file", display_name)
                     document.setdefault("openrelik_source_path", file_path)
