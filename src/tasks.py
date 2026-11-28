@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Any
 
 from elasticsearch import Elasticsearch
@@ -16,6 +17,9 @@ BULK_MAX_CHUNK_BYTES = 50 * 1024 * 1024
 # How many indexing errors to keep in the task result.
 MAX_ERRORS_KEPT = 10
 BULK_ACTIONS = {"index", "create"}
+# Files the export reads: JSON lines. Other files from the workflow (report zips,
+# TSVs, databases) are passed over.
+JSON_LINES_EXTENSIONS = (".jsonl", ".ndjson", ".json")
 
 TASK_METADATA = {
     "display_name": "Elasticsearch Export",
@@ -24,9 +28,13 @@ TASK_METADATA = {
         {
             "name": "index_name",
             "label": "Elasticsearch index name",
-            "description": "Index where documents will be stored.",
+            "description": (
+                "Index where documents will be stored. When empty: the index in the"
+                " file's bulk action lines (Elasticsearch bulk NDJSON), else"
+                " <tool>-<input> from the file, such as ileapp-myphone."
+            ),
             "type": "text",
-            "required": True,
+            "required": False,
         },
         {
             "name": "id_field",
@@ -41,7 +49,7 @@ TASK_METADATA = {
             "description": "If unchecked, each line is indexed as plain text.",
             "type": "checkbox",
             "required": False,
-            "default_value": True,
+            "value": True,
         },
         {
             "name": "elasticsearch_url",
@@ -98,7 +106,7 @@ TASK_METADATA = {
             "description": "Enable TLS certificate verification (default: true).",
             "type": "checkbox",
             "required": False,
-            "default_value": True,
+            "value": True,
         },
     ],
 }
@@ -168,6 +176,44 @@ def _build_es_client(task_config: dict[str, Any]) -> Elasticsearch:
     return Elasticsearch(es_url, **client_kwargs)
 
 
+def _index_name(text: str) -> str:
+    """A valid Elasticsearch index name: lowercase, without the characters ES rejects."""
+    return re.sub(r"[^a-z0-9_.-]+", "-", text.lower()).strip("-_.")[:200]
+
+
+def _default_index(input_file: dict[str, Any], workflow_id: str | None) -> str:
+    """<tool>-<input> for a worker's timeline file, such as ileapp-myphone.
+
+    The tool is the first part of the file's data type (ileapp:timeline). The input is
+    the file name without its extension, "_partNNN", and what the workers append to
+    it: "_<tool>..." (myphone_ileapp_timeline) or "_<artifact>" when the data type ends
+    with the artifact (dissect:timeline:browser.history, mypc_browser_history).
+    """
+    data_type = input_file.get("data_type") or ""
+    parts = data_type.split(":")
+    tool = _index_name(parts[0]) if len(parts) > 1 else ""
+    name = input_file.get("display_name") or os.path.basename(input_file.get("path") or "")
+    name = re.sub(r"\.(jsonl|ndjson|json|txt|csv|log)$", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"_part\d+$", "", name)
+    if tool:
+        before_tool = re.split(rf"_{re.escape(tool)}(?:_|$)", name, flags=re.IGNORECASE)[0]
+        if before_tool != name:
+            name = before_tool
+        elif len(parts) > 2:
+            artifact = re.sub(r"[^a-z0-9]+", "_", parts[-1].lower()).strip("_")
+            if artifact and name.lower().endswith("_" + artifact):
+                name = name[: -len(artifact) - 1]
+    source = _index_name(name)
+    if tool and source:
+        return f"{tool}-{source}"
+    return f"openrelik-{source or _index_name(workflow_id or '') or 'export'}"
+
+
+def _is_json_lines(input_file: dict[str, Any]) -> bool:
+    name = input_file.get("display_name") or input_file.get("path") or ""
+    return name.lower().endswith(JSON_LINES_EXTENSIONS)
+
+
 def _normalize_document(raw: str, parse_json_lines: bool) -> dict[str, Any]:
     if not parse_json_lines:
         return {"message": raw.rstrip("\n")}
@@ -201,10 +247,19 @@ def export(
     del output_path
     input_files = get_input_files(pipe_result, input_files or [])
     task_config = task_config or {}
+    passed_over = [
+        f.get("display_name") or os.path.basename(f.get("path") or "")
+        for f in input_files
+        if not _is_json_lines(f)
+    ]
+    input_files = [f for f in input_files if _is_json_lines(f)]
+    if not input_files:
+        raise RuntimeError(
+            "No JSON lines files (.jsonl, .ndjson, .json) in the input: "
+            + (", ".join(passed_over) or "none")
+        )
 
-    index_name = task_config.get("index_name")
-    if not index_name:
-        raise RuntimeError("task_config.index_name is required")
+    index_name = (task_config.get("index_name") or "").strip() or None
 
     id_field = task_config.get("id_field")
     parse_json_lines = _to_bool(task_config.get("parse_json_lines"), default=True)
@@ -212,13 +267,15 @@ def export(
     client = _build_es_client(task_config)
 
     counts = {"skipped_lines": 0, "bulk_action_lines": 0}
+    indexes: dict[str, int] = {}
 
     def actions():
         for input_file in input_files:
             file_path = input_file.get("path")
             display_name = input_file.get("display_name")
+            file_index = index_name or _default_index(input_file, workflow_id)
 
-            with open(file_path, encoding="utf-8") as file_handle:
+            with open(file_path, encoding="utf-8", errors="replace") as file_handle:
                 for line_number, line in enumerate(file_handle, start=1):
                     if not line.strip():
                         continue
@@ -232,6 +289,9 @@ def export(
                     # Bulk NDJSON files carry action lines; the index is ours.
                     if parse_json_lines and _is_bulk_action(document):
                         counts["bulk_action_lines"] += 1
+                        target = next(iter(document.values())).get("_index")
+                        if not index_name and isinstance(target, str) and _index_name(target):
+                            file_index = _index_name(target)
                         continue
 
                     # Kibana data views use @timestamp; Timesketch JSONL has datetime.
@@ -242,7 +302,8 @@ def export(
                     document.setdefault("openrelik_source_path", file_path)
                     document.setdefault("openrelik_line_number", line_number)
 
-                    action = {"_index": index_name, "_source": document}
+                    indexes[file_index] = indexes.get(file_index, 0) + 1
+                    action = {"_index": file_index, "_source": document}
                     doc_id = document.get(id_field) if id_field else None
                     if doc_id:
                         action["_id"] = str(doc_id)
@@ -272,7 +333,7 @@ def export(
                 data={
                     "indexed_documents": indexed_documents,
                     "failed_documents": failed_documents,
-                    "index_name": index_name,
+                    "index_names": sorted(indexes),
                 },
             )
 
@@ -287,10 +348,12 @@ def export(
         workflow_id=workflow_id,
         command="elasticsearch.bulk",
         meta={
-            "index_name": index_name,
+            "index_name": ", ".join(sorted(indexes)),
+            "indexes": indexes,
             "indexed_documents": indexed_documents,
             "failed_documents": failed_documents,
             "first_errors": first_errors,
+            "files_passed_over": passed_over,
             **counts,
         },
     )

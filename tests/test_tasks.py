@@ -214,9 +214,107 @@ def test_export_sets_timestamp_from_datetime(
     assert "@timestamp" not in sources[2]
 
 
+@mock.patch("src.tasks.create_task_result")
 @mock.patch("src.tasks.get_input_files")
-def test_export_requires_index_name(mock_get_input_files):
-    mock_get_input_files.return_value = []
+@mock.patch("src.tasks._build_es_client")
+def test_export_without_index_name_uses_bulk_action_index(
+    mock_build_client, mock_get_input_files, mock_create_task_result, tmp_path
+):
+    input_file = tmp_path / "x.ndjson"
+    input_file.write_text('{"index":{"_index":"ileapp-My Phone"}}\n{"message":"a"}\n')
+    mock_get_input_files.return_value = [{
+        "path": str(input_file),
+        "display_name": "myphone_ileapp_timeline_part001.ndjson",
+        "data_type": "ileapp:timeline",
+    }]
+    fake, sent = _fake_streaming_bulk()
 
-    with pytest.raises(RuntimeError, match="index_name"):
-        tasks.export.run(task_config={})
+    with mock.patch("src.tasks.streaming_bulk", fake):
+        tasks.export.run(workflow_id="wf-1", task_config={"index_name": ""})
+
+    assert [a["_index"] for a in sent] == ["ileapp-my-phone"]
+    meta = mock_create_task_result.call_args.kwargs["meta"]
+    assert meta["index_name"] == "ileapp-my-phone"
+    assert meta["indexes"] == {"ileapp-my-phone": 1}
+
+
+@mock.patch("src.tasks.create_task_result")
+@mock.patch("src.tasks.get_input_files")
+@mock.patch("src.tasks._build_es_client")
+def test_export_without_index_name_uses_tool_and_input(
+    mock_build_client, mock_get_input_files, mock_create_task_result, tmp_path
+):
+    first = tmp_path / "a.jsonl"
+    first.write_text('{"message":"a"}\n')
+    second = tmp_path / "b.jsonl"
+    second.write_text('{"message":"b"}\n')
+    mock_get_input_files.return_value = [
+        {"path": str(first), "display_name": "Alices Mac_macapt_timeline.jsonl",
+         "data_type": "macapt:timeline"},
+        {"path": str(second), "display_name": "results.jsonl"},
+    ]
+    fake, sent = _fake_streaming_bulk()
+
+    with mock.patch("src.tasks.streaming_bulk", fake):
+        tasks.export.run(workflow_id="wf-1", task_config={})
+
+    assert [a["_index"] for a in sent] == ["macapt-alices-mac", "openrelik-results"]
+
+
+def test_default_index():
+    assert tasks._default_index(
+        {"display_name": "00008030-001259123E50802E_ileapp_timeline_part001.ndjson",
+         "data_type": "ileapp:timeline"}, "wf") == "ileapp-00008030-001259123e50802e"
+    assert tasks._default_index(
+        {"display_name": "host_hayabusa.jsonl", "data_type": "hayabusa:detections"}, "wf"
+    ) == "hayabusa-host"
+    assert tasks._default_index(
+        {"display_name": "MYPC_browser_history.jsonl", "data_type": "dissect:timeline:browser.history"},
+        "wf") == "dissect-mypc"
+    assert tasks._default_index(
+        {"display_name": "web01_shell_history_part002.ndjson", "data_type": "uac:timeline:shell_history"},
+        "wf") == "uac-web01"
+    assert tasks._default_index({"path": "/x/", "display_name": ""}, "WF 1") == "openrelik-wf-1"
+
+
+def test_checkbox_defaults_use_value():
+    # The OpenRelik UI pre-fills a field from "value"; without it a checkbox saves false.
+    fields = {f["name"]: f for f in tasks.TASK_METADATA["task_config"]}
+    assert fields["parse_json_lines"]["value"] is True
+    assert fields["verify_certs"]["value"] is True
+    assert fields["index_name"]["required"] is False
+
+
+@mock.patch("src.tasks.create_task_result")
+@mock.patch("src.tasks.get_input_files")
+@mock.patch("src.tasks._build_es_client")
+def test_export_reads_only_json_lines_files(
+    mock_build_client, mock_get_input_files, mock_create_task_result, tmp_path
+):
+    # A workflow passes on every file: the report zip and TSVs are not timelines.
+    report = tmp_path / "report.zip"
+    report.write_bytes(b"PK\x03\x04\x14\x00\xcd]\xfb")
+    tsv = tmp_path / "calls.tsv"
+    tsv.write_text("a\tb\n")
+    timeline = tmp_path / "t.jsonl"
+    timeline.write_bytes(b'{"message":"a\xff"}\n')
+    mock_get_input_files.return_value = [
+        {"path": str(report), "display_name": "x_ileapp_report.zip"},
+        {"path": str(tsv), "display_name": "Call History.tsv"},
+        {"path": str(timeline), "display_name": "x_ileapp_timeline.jsonl"},
+    ]
+    fake, sent = _fake_streaming_bulk()
+
+    with mock.patch("src.tasks.streaming_bulk", fake):
+        tasks.export.run(workflow_id="wf-1", task_config={"index_name": "idx"})
+
+    assert [a["_source"]["message"] for a in sent] == ["a\ufffd"]
+    meta = mock_create_task_result.call_args.kwargs["meta"]
+    assert meta["files_passed_over"] == ["x_ileapp_report.zip", "Call History.tsv"]
+
+
+@mock.patch("src.tasks.get_input_files")
+def test_export_fails_without_json_lines_files(mock_get_input_files, tmp_path):
+    mock_get_input_files.return_value = [{"path": "/x/r.zip", "display_name": "r.zip"}]
+    with pytest.raises(RuntimeError, match="No JSON lines files.*r.zip"):
+        tasks.export.run(workflow_id="wf-1", task_config={})

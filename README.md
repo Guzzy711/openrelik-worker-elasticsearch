@@ -5,7 +5,8 @@ OpenRelik worker that exports line-based worker results (JSONL or raw lines) to 
 ## What this worker does
 
 - Accepts files from upstream workflow workers.
-- Reads each line from each file.
+- Reads each line of each JSON lines file (`.jsonl`, `.ndjson`, `.json`). Other files a
+  workflow passes on (report zips, TSVs, databases) are passed over and listed in the result.
 - Indexes JSON documents (or raw lines as text) into Elasticsearch.
 - Adds OpenRelik context fields (`openrelik_workflow_id`, source file/path, line number).
 
@@ -21,7 +22,10 @@ OpenRelik worker that exports line-based worker results (JSONL or raw lines) to 
 
 ### Task config
 
-- `index_name` (required): target Elasticsearch index.
+- `index_name` (optional): target Elasticsearch index. When empty, each file goes to the
+  index in its bulk action lines (Elasticsearch bulk NDJSON from the UAC, iLEAPP, ALEAPP,
+  mac_apt and Dissect workers), else to `<tool>-<input>` from the file's data type and
+  name (`ileapp-myphone`), else `openrelik-<file>`.
 - `id_field` (optional): JSON field to use as `_id`.
 - `parse_json_lines` (optional, default `true`): parse each line as JSON. If disabled, line is indexed as `{ "message": "..." }`.
 - `elasticsearch_url` (optional): Elasticsearch URL override per task.
